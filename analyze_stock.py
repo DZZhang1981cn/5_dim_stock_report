@@ -196,8 +196,49 @@ def score_financials(f: dict | None) -> tuple[int, dict]:
         elif 15 <= pe <= 30: signals.append(('PE', 0, f'{pe:.1f} 估值合理'))
         elif pe > 30: signals.append(('PE', -0.5, f'{pe:.1f} 估值偏高'))
 
+    # 财务趋势：ROE / 毛利率 4 季滚动均值的方向（剔除季节性噪声）
+    hist = f.get('_history', [])
+    if isinstance(hist, list) and len(hist) >= 8:
+        def _get_seq(key):
+            vals = []
+            for r in reversed(hist):  # 最早→最近
+                v = r.get(key)
+                if v is not None:
+                    v = float(v)
+                    vals.append(v if v <= 1 else v)  # 归一化：小数或百分比同存
+            return vals
+
+        def _rolling4(vals):
+            if len(vals) < 4: return []
+            return [sum(vals[i:i+4])/4 for i in range(len(vals)-3)]
+
+        roe_seq = _get_seq('ROEJQ')
+        roe_roll = _rolling4(roe_seq)
+        if len(roe_roll) >= 2:
+            recent, prev = roe_roll[-1], roe_roll[-2]
+            chg = recent - prev
+            raw['roe_trend_4q'] = round(chg * 100, 2) if chg <= 1 else round(chg, 2)
+            if chg > 0.02:
+                signals.append(('ROE趋势', 1, f'近4季滚动向上 +{abs(chg)*100:.1f}pct'))
+            elif chg > 0.005:
+                signals.append(('ROE趋势', 0.5, f'近4季滚动微升'))
+            elif chg < -0.02:
+                signals.append(('ROE趋势', -1, f'近4季滚动下滑 {abs(chg)*100:.1f}pct'))
+            elif chg < -0.005:
+                signals.append(('ROE趋势', -0.5, f'近4季滚动微降'))
+
+        margin_seq = _get_seq('XSMLL')
+        margin_roll = _rolling4(margin_seq)
+        if len(margin_roll) >= 2:
+            recent_m, prev_m = margin_roll[-1], margin_roll[-2]
+            chg_m = recent_m - prev_m
+            raw['margin_trend_4q'] = round(chg_m * 100, 2) if chg_m <= 1 else round(chg_m, 2)
+            if chg_m > 0.02:
+                signals.append(('毛利率趋势', 0.5, f'近4季滚动向上 +{abs(chg_m)*100:.1f}pct'))
+
     s = sum(w for _, w, _ in signals)
-    score = 1 if s >= 1.5 else (-1 if s <= -1.5 else 0)
+    # 正向阈值放宽（≥0.5），趋势改善不应被静态缺陷完全抵消
+    score = 1 if s >= 0.5 else (-1 if s <= -1.5 else 0)
     return score, _scored({'provided': True, 'signals': signals, 'raw': raw}, score)
 
 
@@ -224,6 +265,19 @@ def score_shareholders(s: dict | None) -> tuple[int, dict]:
         elif top10 >= 50: signals.append(('Top10 持股', 0.5, f'{top10:.1f}% 集中度健康'))
         elif top10 >= 30: signals.append(('Top10 持股', 0, f'{top10:.1f}% 集中度一般'))
         else: signals.append(('Top10 持股', -1, f'{top10:.1f}% 集中度低（散户主导）'))
+
+    # 股东户数加速度（多期环比趋势方向）
+    accel = s.get('accel_judgement', '')
+    if accel:
+        raw['accel_judgement'] = accel
+        if '加速集中' in accel:
+            signals.append(('股东加速度', 1, accel))
+        elif '减缓集中' in accel:
+            signals.append(('股东加速度', 0.5, accel))
+        elif '加速分散' in accel:
+            signals.append(('股东加速度', -1, accel))
+        elif '减缓分散' in accel:
+            signals.append(('股东加速度', -0.5, accel))
 
     cnt = s.get('count_current')
     if cnt is not None:
